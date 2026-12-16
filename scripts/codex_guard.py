@@ -1111,6 +1111,28 @@ def doctor(verbose=True):
                            "菜单里还写着老版本客户端的地址（/Applications/Codex.app），"
                            "客户端搬家后这些功能会全部失灵", "fix"))
 
+        # 2026-12-17 实测（关键）：direct 模式下真正让模型消失的不是线路，
+        # 而是菜单里这一行 —— 它把客户端的模型下拉框锁死在 CCS 生成的本地目录上，
+        # 盖掉了官方账号自己的可访问目录。
+        #   model_catalog_json = "cc-switch-model-catalog.json"
+        # 实测对照：官方目录 GET /backend-api/codex/models?client_version=... 有 13 条
+        # （含 gpt-6.3-astra / 6.2-astra / 6.2-sol / gpt-reserve / 6-luna / 5.6-luna），
+        # 全部 HTTP 200 且真实回复 PONG；而 CCS 本地目录只有 11 条，
+        # 其中 gpt-5.5 / gpt-5.4 / gpt-5.4-mini 在官方侧一律 HTTP 400 model_not_found
+        # —— 这三条是「选了就连不上」的死选项。
+        # 所以 direct 模式下这行必须删掉，让客户端回到官方目录。
+        if mode == "direct":
+            mc = re.search(r'^\s*model_catalog_json\s*=\s*"?([^"\s]+)"?', src, re.M)
+            if mc:
+                ISSUES.append(("direct-catalog-override",
+                               "菜单里的 model_catalog_json=%s 把模型下拉框锁死在 "
+                               "CC Switch 生成的本地目录上，盖掉了你 ChatGPT 账号自己的"
+                               "模型目录——官方目录有 13 个模型（含 GPT-6.3 Astra），"
+                               "本地目录只有 11 个且含 3 个官方侧不存在的死选项"
+                               "（gpt-5.5 / 5.4 / 5.4-mini，实测 HTTP 400）。"
+                               "这就是「客户端连不上」和「看不到 6.3 Astra」的同一个根因"
+                               % mc.group(1), "fix"))
+
         cur = re.search(r'^\s*model\s*=\s*"([^"]+)"', src, re.M)
         want = _provider_model(current_route()) if mode == "proxy" else None
         if want and cur and cur.group(1) != want:
@@ -1124,17 +1146,20 @@ def doctor(verbose=True):
     # ---- 检查「模式」与「界面选的线路」是否自洽 ----
     # 2026-12-17 实测：live-state 里 mode=direct（官方直连），
     # 但数据库 is_current 仍指着 AIX PRO 线 —— 界面显示的线路和实际模式对不上。
-    # direct 模式下 proxy_route 被忽略，模型列表来自官方账号而非 AIX，
-    # 所以「AIX 上新了模型但客户端看不到」就是这个原因。
+    # direct 模式下 proxy_route 被忽略，模型列表来自官方账号而非 AIX。
     # ⚠️ 只报警、不擅自改：用户可能就是想用官方直连。
+    # ⚠️ 2026-12-17 修正文案：早先写的「所以这条线上新了模型你在客户端里也看不到」
+    #    是错的——官方目录本身就有 gpt-6.3-astra，看不到是因为 model_catalog_json
+    #    覆盖了官方目录（见上面的 direct-catalog-override）。
     if mode == "direct" and route:
         db_route = _db_current_provider()
         if db_route and not str(db_route).startswith("codex-official"):
             ISSUES.append(("mode-route-mismatch",
                            "CC Switch 当前是「官方直连」模式，但界面里选中的供应商仍是"
-                           "「%s」——两边不自洽。官方直连模式下模型列表来自你的 "
-                           "ChatGPT 账号而不是这条线路，"
-                           "所以这条线上新了模型你在客户端里也看不到"
+                           "「%s」——两边不自洽。官方直连模式下请求走你的 ChatGPT 账号，"
+                           "这条线路不会被用到；如果你确认只用原生路线，"
+                           "可以在 CC Switch 界面把选中的供应商也改成官方直连，"
+                           "让界面显示和实际行为一致"
                            % (_provider_name(db_route) or db_route[:8]), "warn"))
 
     if mode == "proxy" and route:
@@ -1444,6 +1469,21 @@ def fix():
                 src = re.sub(r"\n{3,}", "\n\n", src)
                 FIX_LOG.append("删掉官方直连菜单里的 [model_providers.custom] 小节"
                                "（第三方路由专用，直连留着只会添乱）")
+
+            # 1a-3. 官方直连模式下，model_catalog_json 必须删掉。
+            # 2026-12-17 实测：它把客户端模型下拉框锁死在 CCS 生成的本地目录上，
+            # 盖掉官方账号自己的可访问目录（13 个，含 gpt-6.3-astra）；
+            # 本地目录只有 11 个，且 gpt-5.5/5.4/5.4-mini 在官方侧一律 400。
+            # 删掉后客户端才会回到官方目录 ——「连不上」和「看不到 6.3 Astra」
+            # 是同一个根因。
+            m = re.search(r"^[ \t]*model_catalog_json[ \t]*=.*$\n?", src, re.M)
+            if m:
+                src = src[:m.start()] + src[m.end():]
+                FIX_LOG.append("撕掉官方直连菜单里的 model_catalog_json"
+                               "（它把模型下拉框锁死在 CC Switch 的本地目录上，"
+                               "盖掉了官方账号自己的 13 个模型；"
+                               "本地目录里 gpt-5.5/5.4/5.4-mini 在官方侧一律 400，"
+                               "选了就连不上）")
 
         if mode == "proxy":
             # 1b. model_provider 必须在文件最顶上（放在小节里等于没写）
