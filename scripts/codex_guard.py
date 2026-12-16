@@ -683,9 +683,15 @@ def _clash_controller():
 def _clash_runtime_has_rule(domain):
     """只读：Clash 内核运行时规则表里有没有这条域名规则。
 
-       这是本轮最关键的一个判据——**文件里有规则 ≠ 内核加载了规则**。
+       这是 2026-11-01 最关键的一个判据——**文件里有规则 ≠ 内核加载了规则**。
        实测：守护把 DIRECT 规则写进 rocket.yaml 了，
        但内核运行时 678 条规则里「888aix」出现 0 次 → 规则根本没进去。
+
+       ⚠️ 2026-12-17 适配 mihomo 内核：
+       内核从 clashr 换成了 **mihomo v1.19.33**，它的 `/rules` 接口
+       直接返回 404 / `{"message":"Unsupported core operation"}`。
+       所以这里必须先探测接口是否可用——**不能用就返回 None（判断不了），
+       不能误报成"规则丢了"**，否则守护会陷入"重载→还是读不到→再重载"的死循环。
     """
     base, secret = _clash_controller()
     if not base:
@@ -695,7 +701,11 @@ def _clash_runtime_has_rule(domain):
         req = urllib.request.Request(base + "/rules")
         if secret:
             req.add_header("Authorization", "Bearer " + secret)
-        d = json.loads(urllib.request.urlopen(req, timeout=6).read().decode())
+        raw = urllib.request.urlopen(req, timeout=6).read().decode()
+        d = json.loads(raw)
+        # mihomo 的 /rules 会返回 {"message": "Unsupported core operation"}
+        if not isinstance(d, dict) or "rules" not in d:
+            return None
         for r in (d.get("rules") or []):
             p = str(r.get("payload") or "")
             if domain in p and str(r.get("proxy")) == "DIRECT":
@@ -703,6 +713,48 @@ def _clash_runtime_has_rule(domain):
         return False
     except Exception:
         return None
+
+
+def _clash_runtime_mode():
+    """只读：Clash 内核当前的运行模式（rule / global / direct）。
+
+       2026-12-17 实测踩到的新坑：配置文件里写的是 `mode: Rule`，
+       规则也都在，但**运行时被客户端切成了 `global`（全局代理）**。
+       global 模式下所有流量强制走代理节点，**rules 段整个被绕过**，
+       写多少条 DIRECT 规则都没用——这是比"规则没加载"更隐蔽的一层。
+       修法：PATCH /configs {"mode":"rule"}，实测立刻生效（经 Clash 4/4 全通）。
+    """
+    base, secret = _clash_controller()
+    if not base:
+        return None
+    import urllib.request
+    try:
+        req = urllib.request.Request(base + "/configs")
+        if secret:
+            req.add_header("Authorization", "Bearer " + secret)
+        d = json.loads(urllib.request.urlopen(req, timeout=6).read().decode())
+        return str(d.get("mode") or "").lower() or None
+    except Exception:
+        return None
+
+
+def _clash_set_mode(mode="rule"):
+    """把 Clash 内核切回规则模式（不重启内核）"""
+    base, secret = _clash_controller()
+    if not base:
+        return False
+    import urllib.request
+    try:
+        data = json.dumps({"mode": mode}).encode()
+        req = urllib.request.Request(
+            base + "/configs", data=data,
+            headers={"Content-Type": "application/json"}, method="PATCH")
+        if secret:
+            req.add_header("Authorization", "Bearer " + secret)
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except Exception:
+        return False
 
 
 def _clash_reload_if_needed():
@@ -721,9 +773,30 @@ def _clash_reload_if_needed():
     base, secret = _clash_controller()
     if not base:
         return False
+
+    # ---------- 第一步：先把模式掰回 rule ----------
+    # 2026-12-17 实测：配置文件写 mode: Rule、规则也都在，
+    # 但运行时被客户端切成了 global —— global 下 rules 段整个被绕过，
+    # 这时候重载配置也是白费，必须先改模式。
+    mode = _clash_runtime_mode()
+    if mode and mode != "rule":
+        if _clash_set_mode("rule"):
+            FIX_LOG.append(
+                "Clash 内核当前是「%s」模式，已切回规则模式——"
+                "全局代理模式下 rules 段整个被绕过，"
+                "写多少条直连规则都没用（配置文件里写的还是 mode: Rule，"
+                "是客户端在运行时改的）" % mode)
+        else:
+            say("  ⚠ Clash 模式切不回 rule（当前 %s）" % mode)
+
+    # ---------- 第二步：再看规则有没有加载 ----------
     # 先看运行时有没有；有就不用动
     has = _clash_runtime_has_rule("api.888aix.cn")
     if has is True:
+        return False
+    # ⚠️ None = 判断不了（mihomo 的 /rules 不支持）。
+    # 这时不能盲目重载——重载完还是读不到，会陷入"重载→读不到→再重载"的死循环。
+    if has is None:
         return False
     import urllib.request
     import urllib.error
@@ -745,6 +818,8 @@ def _clash_reload_if_needed():
                        "（之前只改了文件没重载，内核里的 678 条规则一条 888aix 都没有，"
                        "导致 CC Switch 走 Clash 时全部失败）")
         return True
+    if has2 is None:
+        return False
     FIX_LOG.append("Clash 配置已重载，但运行时规则表里仍找不到 AIX 直连规则——"
                    "CC Switch 走 Clash 可能仍会失败，建议检查 Clash 客户端")
     return False
@@ -1045,6 +1120,23 @@ def doctor(verbose=True):
 
     # ---- 检查连接池坏连接（中转商掐断 keep-alive 所致）----
     route = current_route()
+
+    # ---- 检查「模式」与「界面选的线路」是否自洽 ----
+    # 2026-12-17 实测：live-state 里 mode=direct（官方直连），
+    # 但数据库 is_current 仍指着 AIX PRO 线 —— 界面显示的线路和实际模式对不上。
+    # direct 模式下 proxy_route 被忽略，模型列表来自官方账号而非 AIX，
+    # 所以「AIX 上新了模型但客户端看不到」就是这个原因。
+    # ⚠️ 只报警、不擅自改：用户可能就是想用官方直连。
+    if mode == "direct" and route:
+        db_route = _db_current_provider()
+        if db_route and not str(db_route).startswith("codex-official"):
+            ISSUES.append(("mode-route-mismatch",
+                           "CC Switch 当前是「官方直连」模式，但界面里选中的供应商仍是"
+                           "「%s」——两边不自洽。官方直连模式下模型列表来自你的 "
+                           "ChatGPT 账号而不是这条线路，"
+                           "所以这条线上新了模型你在客户端里也看不到"
+                           % (_provider_name(db_route) or db_route[:8]), "warn"))
+
     if mode == "proxy" and route:
         # ---- 检查「界面选的线路」和「实际转发的线路」是不是同一条 ----
         db_route = _db_current_provider()
@@ -1107,7 +1199,18 @@ def doctor(verbose=True):
                                "CC Switch 走系统代理时会落到兜底规则走境外节点，"
                                "上游连接会被掐", "fix"))
             else:
-                # 文件里有，但内核不一定加载了 —— 必须查运行时规则表
+                # ---- 先查运行模式：global 下 rules 段整个被绕过 ----
+                # 2026-12-17 实测：配置文件写 mode: Rule、规则也都在，
+                # 但运行时被客户端切成 global → 直连规则全部失效。
+                mode = _clash_runtime_mode()
+                if mode and mode != "rule":
+                    ISSUES.append(("clash-mode-not-rule",
+                                   "Clash 内核当前是「%s」模式，不是规则模式——"
+                                   "全局代理模式下 rules 段整个被绕过，"
+                                   "配置文件里的直连规则一条都不生效"
+                                   "（配置文件写的还是 mode: Rule，是客户端运行时改的）"
+                                   % mode, "fix"))
+                # ---- 再查规则有没有加载（文件里有 ≠ 内核加载了）----
                 has = _clash_runtime_has_rule("api.888aix.cn")
                 if has is False:
                     ISSUES.append(("clash-rule-not-loaded",
@@ -1115,6 +1218,7 @@ def doctor(verbose=True):
                                    "——规则改完没重新加载，等于没加。"
                                    "CC Switch 走 Clash 时会全部失败（实测 0/6 全败、"
                                    "直连 5/6 正常）", "fix"))
+                # has is None = mihomo 内核不支持 /rules，判断不了，不误报
         except Exception:
             pass
 
@@ -1193,15 +1297,27 @@ def doctor(verbose=True):
         if not ISSUES:
             say("  ✓ 一切健康，什么毛病都没有")
         else:
-            say("  发现 %d 个问题：" % len(ISSUES))
-            say("")
-            for i, (_, desc, cure) in enumerate(ISSUES, 1):
-                say("  %d. %s" % (i, desc))
-            say("")
-            say("  → 一次治好：%s fix" % sys.argv[0])
+            # 区分「要修的」和「只是提醒你知道的」——后者不该混进"问题"里吓人
+            fixable = [x for x in ISSUES if x[2] != "warn"]
+            warns = [x for x in ISSUES if x[2] == "warn"]
+            if fixable:
+                say("  发现 %d 个问题：" % len(fixable))
+                say("")
+                for i, (_, desc, cure) in enumerate(fixable, 1):
+                    say("  %d. %s" % (i, desc))
+                say("")
+                say("  → 一次治好：%s fix" % sys.argv[0])
+            if warns:
+                if fixable:
+                    say("")
+                say("  另外 %d 条提醒（不用修，但你要知道）：" % len(warns))
+                say("")
+                for i, (_, desc, _) in enumerate(warns, 1):
+                    say("  %d. %s" % (i, desc))
         say("")
         say("=" * 62)
-    return len(ISSUES) == 0
+    # 只有「要修的」才算不健康；提醒项不影响健康判定
+    return not [x for x in ISSUES if x[2] != "warn"]
 
 
 # ================================================================ fix
